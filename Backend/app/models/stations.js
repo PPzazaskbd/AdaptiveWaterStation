@@ -146,6 +146,11 @@ async function fillSessions(pool, adminId, id, range, {limit, offset}) {
     SELECT fill_id,dispenser_id AS station_id,
       device_id,boot_id,session_no,started_at,ended_at,
       volume_ml,volume_source,summary_sample_id,
+      coalesce((
+        SELECT CASE WHEN jsonb_typeof(t.raw_payload #> '{event,duration_ms}') = 'number'
+                    THEN (t.raw_payload #>> '{event,duration_ms}')::numeric END
+        FROM public.telemetry_sample t WHERE t.sample_id = fill_session.summary_sample_id
+      ), extract(epoch FROM (ended_at - started_at)) * 1000) AS duration_ms,
       summary_sample_id IS NOT NULL AS summary_received
     FROM public.fill_session
     WHERE dispenser_id=$1
@@ -160,7 +165,13 @@ async function fillSessions(pool, adminId, id, range, {limit, offset}) {
     ORDER BY coalesce(ended_at,started_at) DESC NULLS LAST,fill_id DESC
     LIMIT $5 OFFSET $6
   `, [id, range.from, range.to_exclusive, adminId, limit, offset]);
-  return rows;
+  return rows.map(row => {
+    const durationMs = row.duration_ms === null ? null : Number(row.duration_ms);
+    const avgFlow = row.volume_ml !== null && durationMs > 0
+      ? Number((Number(row.volume_ml) * 60 / durationMs).toFixed(3))
+      : null;
+    return {...row, duration_ms: durationMs, avg_flow_l_min: avgFlow};
+  });
 }
 
 async function getSensorStatus(pool, adminId, stationId) {

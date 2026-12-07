@@ -202,6 +202,50 @@ async function finalizeSummary(client, sample, event) {
   return {fill: saved, finalized: true};
 }
 
+// The YF-S401 on node-01 is configured for 98 Hz at 1 L/min.
+const flowDeviceId = 'node-01';
+const pulsesPerLiter = 98 * 60;
+
+async function updateSessionVolume(client, deviceId, bootId, sessionNo, dispenserId) {
+  const {rows: [session]} = await client.query(`
+    SELECT f.fill_id, p.start_count, p.measured_at AS presence_time,
+           s.raw_payload #> '{readings,flow_pulse_count}' AS end_count
+    FROM public.fill_session f
+    JOIN public.telemetry_sample s ON s.sample_id = f.summary_sample_id
+    LEFT JOIN LATERAL (
+      SELECT t.raw_payload #> '{readings,flow_pulse_count}' AS start_count, t.measured_at
+      FROM public.telemetry_sample t
+      WHERE t.device_id = f.device_id AND t.boot_id = f.boot_id
+        AND t.dispenser_id = f.dispenser_id AND t.seq < s.seq
+        AND t.raw_payload #>> '{event,type}' = 'PRESENCE'
+        AND t.raw_payload #> '{event,session_no}' = to_jsonb(f.session_no)
+        AND t.raw_payload->'test_data' IS DISTINCT FROM 'true'::jsonb
+      ORDER BY t.seq LIMIT 1
+    ) p ON true
+    WHERE f.device_id = $1 AND f.boot_id = $2
+      AND f.session_no = $3 AND f.dispenser_id = $4
+      AND (
+        s.raw_payload #> '{event,volume_ml}' = 'null'::jsonb
+        OR (s.raw_payload #> '{event,volume_ml}' = '0'::jsonb
+            AND s.raw_payload #>> '{event,volume_source}' = 'TIMER')
+      )
+  `, [deviceId, bootId, sessionNo, dispenserId]);
+  if (!session) return null;
+
+  const {start_count: start, end_count: end} = session;
+  // Events snapshot the most recent sensor reading. Equal counts can be stale.
+  const hasFlow = uint32(start) && uint32(end) && end <= 2147483647 && end > start;
+  const volumeMl = hasFlow ? (end - start) * 1000 / pulsesPerLiter : null;
+  const {rows: [fill]} = await client.query(`
+    UPDATE public.fill_session
+    SET volume_ml = $2, volume_source = $3,
+        started_at = coalesce(started_at, CASE
+          WHEN ended_at IS NULL OR $4::timestamptz <= ended_at THEN $4::timestamptz END)
+    WHERE fill_id = $1 RETURNING *
+  `, [session.fill_id, volumeMl, hasFlow ? 'FLOW' : null, session.presence_time]);
+  return fill;
+}
+
 // Handles ordinary telemetry and event-bearing telemetry.
 exports.ingest = async (pool, {deviceId, measured, payload, bottleEvent = null}) => {
   const source = sourceIdentity(payload, deviceId);
@@ -228,6 +272,16 @@ exports.ingest = async (pool, {deviceId, measured, payload, bottleEvent = null})
     `, [deviceId]);
 
     if (!device) fail(422, 'device_not_registered');
+
+    const sessionNo = payload.event?.session_no;
+    const flowEvent = deviceId === flowDeviceId && !device.is_simulated &&
+      payload.test_data !== true && source && uint32(sessionNo) && sessionNo > 0 &&
+      (payload.event.type === 'PRESENCE' || payload.event.type === 'SUMMARY');
+    if (flowEvent) {
+      // Serialize both boundaries before inserting either sample under READ COMMITTED.
+      const sessionKey = JSON.stringify([deviceId, source.boot, sessionNo]);
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [sessionKey]);
+    }
 
     const {rows: [inserted]} = await client.query(`
       INSERT INTO public.telemetry_sample
@@ -271,6 +325,11 @@ exports.ingest = async (pool, {deviceId, measured, payload, bottleEvent = null})
         payload.test_data !== true &&
         !device.is_simulated) {
       result = await finalizeSummary(client, inserted, event);
+    }
+
+    if (flowEvent) {
+      const fill = await updateSessionVolume(client, deviceId, source.boot, sessionNo, device.dispenser_id);
+      if (fill && result.fill) result.fill = fill;
     }
 
     if (bottleEvent &&

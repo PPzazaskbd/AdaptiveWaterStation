@@ -130,3 +130,69 @@ test('password-only admin login, station isolation, bridge ingest, and database 
   assert.equal(Number((await db.query('SELECT count(*) FROM dispenser')).rows[0].count), 3);
   assert.equal((await db.query("SELECT to_regclass('dashboard_admin') AS admin_table")).rows[0].admin_table, null);
 });
+
+test('session volume uses pulse boundaries, including late and replayed events', async t => {
+  const telemetry = require('../models/telemetry.js');
+  const stations = require('../models/stations.js');
+  const db = await createLocalDatabase();
+  t.after(() => db.close());
+  const pool = createLocalPool(db);
+    await db.query('INSERT INTO dashboard_admin(email,password_hash) VALUES ($1,$2)',
+    ['flow@example.test', await hashPassword(password)]);
+await db.exec(`
+    INSERT INTO dispenser(name,tank_capacity_ml) VALUES ('Flow station',10000);
+    INSERT INTO device(device_id,dispenser_id,role) VALUES ('node-01',1,'NODE');
+    INSERT INTO dashboard_admin_station(admin_id,dispenser_id) VALUES (1,1);
+  `);
+
+  function ingest(sessionNo, type, count, eventFields = {}, boot = '1234abcd') {
+    const summary = type === 'SUMMARY';
+    const event = summary
+      ? {type, session_no: sessionNo, volume_ml: 0, volume_source: 'TIMER',
+          duration_ms: 30000, stop_reason: 'BOTTLE_REMOVED', ...eventFields}
+      : {type, session_no: sessionNo};
+    return telemetry.ingest(pool, {
+      deviceId: 'node-01',
+      measured: summary ? '2026-12-01T12:00:30Z' : '2026-12-01T12:00:00Z',
+      payload: {node_id: 'node-01', boot_id: boot, seq: 2 * sessionNo + Number(summary),
+        readings: {flow_pulse_count: count}, event},
+    });
+  }
+
+  await ingest(1, 'PRESENCE', 10000);
+  const normal = await ingest(1, 'SUMMARY', 12940);
+  assert.equal(Number(normal.fill.volume_ml), 500);
+  assert.equal(normal.fill.volume_source, 'FLOW');
+
+  const pending = await ingest(2, 'SUMMARY', 18820);
+  assert.equal(pending.fill.volume_ml, null);
+  await ingest(2, 'PRESENCE', 12940, {}, 'other-boot');
+  const page = () => stations.fillSessions(pool, 1, 1, {}, {limit: 20, offset: 0});
+  assert.equal((await page()).find(row => Number(row.session_no) === 2).volume_ml, null);
+  await ingest(2, 'PRESENCE', 12940);
+  assert.equal((await ingest(2, 'SUMMARY', 18820)).duplicate, true);
+
+  await ingest(3, 'PRESENCE', 900);
+  assert.equal((await ingest(3, 'SUMMARY', 900)).fill.volume_ml, null);
+  await ingest(4, 'PRESENCE', 900);
+  assert.equal((await ingest(4, 'SUMMARY', 100)).fill.volume_source, null);
+  await ingest(5, 'PRESENCE', 50);
+  const reported = await ingest(5, 'SUMMARY', 500, {volume_ml: 25, volume_source: 'MASS'});
+  assert.equal(Number(reported.fill.volume_ml), 25);
+  assert.equal(reported.fill.volume_source, 'MASS');
+  await ingest(6, 'PRESENCE', 400);
+  await ingest(6, 'SUMMARY', 988, {duration_ms: 0});
+
+  const rows = await page();
+  const session = n => rows.find(row => Number(row.session_no) === n);
+  assert.equal(rows.length, 6);
+  assert.equal(session(1).duration_ms, 30000);
+  assert.equal(session(1).avg_flow_l_min, 1);
+  assert.equal(Number(session(2).volume_ml), 1000);
+  assert.equal(session(2).avg_flow_l_min, 2);
+  assert.equal(session(3).avg_flow_l_min, null);
+  assert.equal(session(6).avg_flow_l_min, null);
+  const {usage} = await stations.usage(pool, 1, 1, {});
+  assert.equal(Number(usage.recorded_volume_ml), 1625);
+  assert.equal(Number(usage.unknown_volume_cycle_count), 2);
+});
