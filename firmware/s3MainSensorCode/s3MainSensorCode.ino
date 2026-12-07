@@ -77,6 +77,8 @@ void IRAM_ATTR handleFlowInterrupt() {
 
 void setPump(bool turnOn) {
   pumpRunning = turnOn;
+  cloudSetValve(turnOn);
+  cloudSetState(turnOn ? CLOUD_DISPENSING : CLOUD_STANDBY);
   if (RELAY_ACTIVE_LOW) {
     digitalWrite(RELAY_PIN, turnOn ? LOW : HIGH);
   } else {
@@ -490,6 +492,7 @@ void setup() {
   cloudConfig.nodeSampleMs = CLOUD_NODE_SAMPLE_MS;
   cloudConfig.heartbeatMs = CLOUD_HEARTBEAT_MS;
   cloudBegin(cloudConfig);
+  setPump(false);  // first sample reports state STANDBY + valve closed, not null until the first bottle
 
   Serial.print("OPEN DASHBOARD IN BROWSER: http://");
   Serial.println(WiFi.localIP());
